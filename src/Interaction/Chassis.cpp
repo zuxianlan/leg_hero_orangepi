@@ -164,6 +164,11 @@ void class_Chassis::feedback_update()
     Now_dheight_f += 0.118f * (raw_dheight - Now_dheight_f);
     Now_dheight = Now_dheight_f;
 
+    // 横滚通道同理：K_roll / K_droll 随腿长变大（0.13m 时 -900/-126，0.36m 时 -1534/-305），
+    // 高腿时噪声被放大近 2 倍。这里同样用 20Hz 一阶低通（alpha=0.118 @1kHz）。
+    roll_f  += 0.118f * (INS->roll    - roll_f);
+    droll_f += 0.118f * (INS->gyro[1] - droll_f);
+
     Fitting_K_Calc(Fitting_K, P, left_leg.Get_L0(), right_leg.Get_L0());
 
     err[0] = (X_filter - Target_X);                                      // 水平位移误差
@@ -770,8 +775,8 @@ void class_Chassis::MPC_Body_Calc()
     }
     else
     {
-        MPC_body.x(0) = INS->roll;
-        MPC_body.x(1) = INS->gyro[1];
+        MPC_body.x(0) = roll_f;        // 滤波后的横滚角（原 INS->roll）
+        MPC_body.x(1) = droll_f;       // 滤波后的横滚角速度（原 INS->gyro[1]）
         MPC_body.x(2) = Now_height;
         MPC_body.x(3) = Now_dheight;
     }

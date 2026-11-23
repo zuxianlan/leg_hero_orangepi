@@ -74,6 +74,10 @@ namespace {
 
 constexpr int kLegN = 24;
 
+// 速度项终端权重的缩放系数（见 UpdateModel 里的 F' = D·F·D）
+//   1.0 = 不衰减；0.5 = 速度增益减半（推荐）；<0.3 会明显过冲
+constexpr double F_VEL_SCALE = 0.5;
+
 // 第一列：腿长 L [m]；第二列：轮心到腿质心距离 l_w [m]
 constexpr double kLegL[kLegN] = {
     0.1200,0.1317,0.1435,0.1552,0.1670,0.1787,0.1904,0.2022,
@@ -533,8 +537,19 @@ void MPC_Controller::UpdateModel(double L_l, double L_r)
         if (P.allFinite())
         {
             F = P;                 // ★ 终端代价 = Riccati 解
-            P_riccati_ = P;
+            P_riccati_ = P;        // 热启动用未缩放的原解
             riccati_ok_ = (rel < 1e-3);
+
+            // ---- 速度项终端权重做相似变换：F' = D·F·D，D = diag(1, sv, 1, sv) ----
+            // 目的：压低速度反馈增益（抑制 IMU / 编码器噪声），而位置刚度基本不掉。
+            // 必须用 D·F·D 而不是只改对角元：只改对角会破坏 F 的半正定性（det 变负），
+            // QP 的 H 随之不定，qpOASES 直接失败。
+            //   sv=1.0  -> K_dh 212, ζ 0.65（不衰减）
+            //   sv=0.5  -> K_dh 102, ζ 0.34（推荐起点）
+            //   sv=0.3  -> K_dh  62, ζ 0.22（再低会明显过冲）
+            const double sv = F_VEL_SCALE;
+            F(0, 1) *= sv;        F(1, 0) *= sv;        F(1, 1) *= sv * sv;
+            F(2, 3) *= sv;        F(3, 2) *= sv;        F(3, 3) *= sv * sv;
         }
         else
         {
