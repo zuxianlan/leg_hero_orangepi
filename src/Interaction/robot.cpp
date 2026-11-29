@@ -485,10 +485,8 @@ void Robot::Chassis_Control()
              FSM_Chassis.Is_Over_Turn_Confirming()) && FSM_Up_staris.Get_Now_Status_Serial() != UP_STARIS_BEND_LEG)
         {
             float vx_channel = 0, vy_channel = 0, vz_channel = 0, Roll_channel = 0, vel = 0;
-            // sin: 相对角度正弦; cos: 跟随偏航与相对角度差的余弦
-            float sin, cos = 0;
-            // reletive_angle: 云台相对偏航角; tmp_follow_angle: 临时跟随角度
-            float reletive_angle, tmp_follow_angle = 0;
+            // 云台已拆除：操作者坐标系 = 车体坐标系，cos 恒为 1（不再做 cos^3 速度衰减）
+            float cos = 1.0f;
 
         //原地180度掉头，目前被注释
         if (yaw_rotate_active)
@@ -521,12 +519,10 @@ void Robot::Chassis_Control()
             // ---- 正常遥控控制模式 ----
             // 读取遥控器各通道值
             vx_channel = RC.axis[0];      // 前后方向
-            vy_channel = RC.axis[1];      // 左右方向
+            vy_channel = RC.axis[1];      // 左右方向 -> 车体偏航角速度（云台已拆除）
             vz_channel = RC.axis[2];      // 高度方向
             Roll_channel = RC.axis[3];    // 横滚
-            reletive_angle = mc02_SerialPort.Rx_Data.motor_yaw_angle ;
-            sin = sinf(reletive_angle);
-            cos = cosf(follow_yaw_angle - reletive_angle);
+            // 云台已拆除：没有"车体-云台相对角"，cos 保持 1（见上面声明处）
 
             // 跳跃空中阶段超时保护：若起跳后长时间未落地，强制退出跳跃状态
             if(FSM_Jump.Get_Now_Status_Serial() == STRETCH_LEG_AIR)
@@ -579,27 +575,9 @@ void Robot::Chassis_Control()
             Slope_Y.TIM_Calculate_PeriodElapsedCallback();
             Target_Velocity_Y = Slope_Y.Get_Out();
 
-            // 计算合速度大小
-            vel = sqrt(Target_Velocity * Target_Velocity + Target_Velocity_Y * Target_Velocity_Y);
-            // 当按下A/D键时：底盘跟随速度方向旋转（底盘朝向运动方向）
-            if(RC.press_a == 1 || RC.press_d == 1)
-            {
-                tmp_follow_angle = Get_target_angle(Target_Velocity, Target_Velocity_Y, mc02_SerialPort.Rx_Data.motor_yaw_angle, &vel);
-                follow_yaw_angle = tmp_follow_angle + follow_yaw_offset;
-            }
-            else
-            {
-                // 无A/D键按下时：不跟踪速度方向，保持当前跟随偏移角
-                Get_target_angle(Target_Velocity, Target_Velocity_Y, mc02_SerialPort.Rx_Data.motor_yaw_angle, &vel);
-                follow_yaw_angle = follow_yaw_offset;
-            }
-            // 重新计算cos用于后续速度衰减
-            cos = cosf(follow_yaw_angle - reletive_angle);
-            // 倒车时速度减半，限制倒车最大速度
-            if(vel < 0)
-            {
-                vel = 0.5 * vel;
-            }
+            // 云台已拆除：原"底盘朝向运动方向"(A/D) 与 cos^3 速度衰减都依赖云台 yaw 角，
+            // 这里一并停用；操作者坐标系就是车体坐标系，摇杆直接给车体速度。
+            vel = sqrtf(Target_Velocity * Target_Velocity + Target_Velocity_Y * Target_Velocity_Y);
         }
 
             // ---- 小陀螺模式：底盘自旋，通过倾斜控制移动方向 ----
@@ -636,22 +614,12 @@ void Robot::Chassis_Control()
                 Chassis.Set_Target_Pitch(Target_Pitch);
                 Chassis.Set_Spin_Mode(false);
 
-                #if FUS_I6X
-                // 富斯I6X遥控器：偏航角速度由PID计算
-                Target_Omega = -PID_Follow_yaw.Get_Out();
-                //Target_Omega = 0.0f;
-                #endif
-
-                #if GAMEPAD
-                // 游戏手柄：偏航角速度直接由摇杆映射
-                 Target_Omega = vy_channel * RC_to_Chassis_Yaw_Gain;
-                #endif
-
-                // 偏航PID跟随计算
-                PID_Follow_yaw.Set_Target(follow_yaw_angle);
-                PID_Follow_yaw.Set_Now(mc02_SerialPort.Rx_Data.motor_yaw_angle);
-                PID_Follow_yaw.TIM_Calculate_PeriodElapsedCallback();
-                Target_Omega = -PID_Follow_yaw.Get_Out();
+                // ===== 云台已拆除：纯速率控制 =====
+                //   RC.axis[1]（右摇杆左右）直接给车体偏航角速度，不再跟随云台。
+                //   幅度：RC_to_Chassis_Yaw_Gain = 3.0 rad/s @ 满杆（约 172°/s）。
+                //   方向：右打 -> 顺时针（负角速度）；若实车方向相反，把下面的负号去掉。
+                //   （小陀螺模式走上面 spin 分支，不受影响）
+                Target_Omega = -vy_channel * RC_to_Chassis_Yaw_Gain;
 
             }
             
@@ -890,7 +858,7 @@ void Robot::Remote_update()
 #if FUS_I6X
 
     RC.axis[0] = mc02_SerialPort.Rx_Data.RC_ctrl.ch[2];
-    RC.axis[1] = 0.0;
+    RC.axis[1] = mc02_SerialPort.Rx_Data.RC_ctrl.ch[1];
     RC.axis[2] = mc02_SerialPort.Rx_Data.RC_ctrl.ch[3];
     RC.axis[3] = 0.0;
 
