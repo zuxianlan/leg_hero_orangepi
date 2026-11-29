@@ -75,8 +75,10 @@ namespace {
 constexpr int kLegN = 24;
 
 // 速度项终端权重的缩放系数（见 UpdateModel 里的 F' = D·F·D）
-//   1.0 = 不衰减；0.5 = 速度增益减半（推荐）；<0.3 会明显过冲
-constexpr double F_VEL_SCALE = 0.5;
+//   1.0 = 不衰减，F 就是真 Riccati 解，闭环 ζ≈0.70（LQR 给出，与 Q/R 无关）
+//   0.5 = 刚度砍 48%、阻尼增益砍 74%，ζ 掉到 0.25（1 Hz 欠阻尼振铃）—— 已不推荐
+//   注意：sv≠1 时 F 不再是 cost-to-go，u0 也就不再等于 LQR 增益，只能当"阻尼旋钮"用
+constexpr double F_VEL_SCALE = 1.0;
 
 // 第一列：腿长 L [m]；第二列：轮心到腿质心距离 l_w [m]
 constexpr double kLegL[kLegN] = {
@@ -147,9 +149,13 @@ void MPC_Controller::MPC_Init()
     x_max <<  std::numbers::pi / 4.0,  0.5, 0.38, 1.0;
 
     // 状态权重 Q：roll/height 大，速度项小
+    //   h 项：K_h = 0.698·sqrt(Q_h/R)（R=10, m_eff≈18.1 kg），ω_h = sqrt(K_h/m_eff)
+    //     6.5e7 -> K_h 1778 N/m, ω_h 9.9 rad/s, u=±150 的线性区只有 ±8.4 cm（走 10cm 就饱和）
+    //     2.0e7 -> K_h  990 N/m, ω_h 7.4 rad/s, 线性区 ±15 cm，K_dh 从 250 降到 200
+    //   静差靠 Chassis 里新增的高度环积分项消除，不再靠堆 K_h（e/L = 前馈残差/150，与 Q_h 无关）
     Q << 1.5e7, 0.0, 0.0, 0.0,
          0.0, 1.0e3, 0.0, 0.0,
-         0.0, 0.0, 6.5e7, 0.0,
+         0.0, 0.0, 2.0e7, 0.0,
          0.0, 0.0, 0.0, 1.0e3;
 
     // 终端权重 F：★不要在这里调★

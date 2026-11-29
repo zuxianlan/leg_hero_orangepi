@@ -147,6 +147,8 @@ public:
     inline bool Get_above_flag_l()                                     { return above_flag_l; }
     inline bool Get_above_flag_r()                                     { return above_flag_r; }
     inline float Get_Heigh()                                           { return Now_height; }
+    inline float Get_dHeigh()                                          { return Now_dheight; }   // 高度变化率 [m/s]（未滤波，遥测用）
+    inline float Get_Height_I()                                        { return u_I_height; }    // 高度环积分项 [N]（遥测用）
     inline float Get_average_speed()                                   { return average_speed; }
     inline bool  Get_slip_active()                                     { return slip_active; }
     inline float Get_v_filter()                                        { return kf.x_hat(0); }
@@ -207,10 +209,17 @@ private:
     float yaw = 0;
 
     float Now_height = 0;
-    float Now_dheight = 0;
-    float Now_dheight_f = 0;      // Now_dheight 的一阶低通（给 MPC 用，抑制编码器噪声）
-    float roll_f  = 0;            // INS->roll   的 20Hz 低通（给 MPC 用）
-    float droll_f = 0;            // INS->gyro[1] 的 20Hz 低通（给 MPC 用）
+    float Now_dheight = 0;        // 高度变化率 [m/s]，直接用实测（已去掉 20Hz 低通）
+    float roll_f  = 0;            // 给 MPC 用的 roll（已去掉 20Hz 低通，= INS->roll）
+    float droll_f = 0;            // 给 MPC 用的 droll（已去掉 20Hz 低通，= INS->gyro[1]）
+
+    // ===== 4 维 MPC 高度环积分项：消除前馈残差/摩擦造成的静差 =====
+    //   只在 MPC_Body_Calc（1 kHz，固定 dt=1ms）里更新；不放进 MPC_Calculate（那里被限速，dt 会抖）
+    //   Ki = K_h·ω_I，ω_I ≈ ω_h/3；Q_h=2e7/sv=1 时 K_h≈990 N/m、ω_h≈7.4 rad/s
+    //   仿真：40 N 偏置约 0.6 s 抹平，超调 <1 cm；ω_I 超过 ω_h/2 会大幅超调
+    float u_I_height      = 0.0f;     // 左右腿共模力修正 [N]（左腿 +，右腿 −）
+    float u_I_height_ki   = 2500.0f;  // 积分增益 [N/(m·s)]
+    float u_I_height_lim  = 40.0f;    // 积分项限幅 [N]，只需补残差
 
     float Velocity_filter = 0; 
     float X_filter = 0; 

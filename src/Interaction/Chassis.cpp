@@ -158,16 +158,11 @@ void class_Chassis::feedback_update()
     dtheta_err = left_leg.Get_dtheta() - right_leg.Get_dtheta();
     // ========== 当前身体高度与高度变化率（考虑roll角补偿） ==========
     Now_height = (left_leg.Get_L0() * cosf(INS->roll) + right_leg.Get_L0() * cosf(INS->roll)) / 2;
-    // dH 来自关节速度的解析组合，带编码器噪声；F=P 之后 K_dh 从 44 涨到 300+ N/(m/s)，
-    // 不滤波会把噪声放大成明显的腿抖。这里加 20Hz 一阶低通（alpha=0.118 @1kHz）。
-    const float raw_dheight = (left_leg.Get_dL0() * cosf(INS->roll) + right_leg.Get_dL0() * cosf(INS->roll)) / 2.0f;
-    Now_dheight_f += 0.118f * (raw_dheight - Now_dheight_f);
-    Now_dheight = Now_dheight_f;
+    Now_dheight = (left_leg.Get_dL0() * cosf(INS->roll) + right_leg.Get_dL0() * cosf(INS->roll)) / 2.0f;
 
-    // 横滚通道同理：K_roll / K_droll 随腿长变大（0.13m 时 -900/-126，0.36m 时 -1534/-305），
-    // 高腿时噪声被放大近 2 倍。这里同样用 20Hz 一阶低通（alpha=0.118 @1kHz）。
-    roll_f  += 0.118f * (INS->roll    - roll_f);
-    droll_f += 0.118f * (INS->gyro[1] - droll_f);
+    // 横滚通道同理：K_roll / K_droll 随腿长变大，这里也直接用原始陀螺/姿态
+    roll_f  = INS->roll;
+    droll_f = INS->gyro[1];
 
     Fitting_K_Calc(Fitting_K, P, left_leg.Get_L0(), right_leg.Get_L0());
 
@@ -293,13 +288,15 @@ void class_Chassis::Follow_Gimbal_Control()
     // ===== 左腿控制量计算 =====
     T_L = T[0];
     left_leg.Set_Tp(T[2]- PID_tp_omega.Get_Out()); 
-    left_leg.Set_F0(MPC_body.u_out(0) - spring_forcel + M / cosf(left_leg.Get_theta()) + Jump_force - F_mc + 5.0f);
+    // u_I_height：高度环积分项（共模）。左腿 F0 向上为正，所以直接加
+    left_leg.Set_F0(MPC_body.u_out(0) + u_I_height - spring_forcel + M / cosf(left_leg.Get_theta()) + Jump_force - F_mc + 5.0f);
     left_leg.VMC_Calc_2();
 
     // ===== 右腿控制量计算 =====
     T_R = T[1];
     right_leg.Set_Tp(T[3]+ PID_tp_omega.Get_Out());  
-    right_leg.Set_F0(-MPC_body.u_out(1) + spring_forcer - M / cosf(right_leg.Get_theta()) - Jump_force - F_mc - 0.0f);
+    // 右腿 F0 方向镜像（向上为负），所以这里要减
+    right_leg.Set_F0(-(MPC_body.u_out(1) + u_I_height) + spring_forcer - M / cosf(right_leg.Get_theta()) - Jump_force - F_mc - 0.0f);
     right_leg.VMC_Calc_2();
     
     // ===== MPC 动态力矩边界：用本拍刚设好的 F0 / Tp / trim 计算，供下次 MPC 求解 =====
@@ -715,9 +712,11 @@ void class_Chassis::MPC_Body_Calc()
     // 若距上次调用超过 10ms，说明刚切进来 -> 参考从当前高度起步 + 复位 MPC
     static std::chrono::steady_clock::time_point last_call{};
     const auto now_tp = std::chrono::steady_clock::now();
-    const bool just_entered =
-        (last_call.time_since_epoch().count() == 0) ||
-        (std::chrono::duration<double>(now_tp - last_call).count() > 0.010);
+    const double gap = (last_call.time_since_epoch().count() == 0)
+                     ? 1.0e9
+                     : std::chrono::duration<double>(now_tp - last_call).count();
+    const bool just_entered = (gap > 0.010);   // 参考复位/丢弃 QP 工作集
+    const bool mode_switch  = (gap > 0.100);   // 真正的模式切换（积分项复位用，10ms 级的手抖不算）
     last_call = now_tp;
 
     if (just_entered)
@@ -726,6 +725,8 @@ void class_Chassis::MPC_Body_Calc()
         current_ref_dheight = 0.0f;
         MPC_body.Reset();                   // 丢弃 QP 工作集，按当前腿长重建
     }
+    // 积分项只在真正换模式时清；不要跟着 just_entered 清，否则 10ms 看门狗/2mm 重建一触发就重学一遍偏置
+    if (mode_switch) { u_I_height = 0.0f; }
 
     // ================= 高度参考：一阶速率限幅 =================
     // 为什么不用五次多项式规划器：
@@ -742,6 +743,31 @@ void class_Chassis::MPC_Body_Calc()
 
         current_ref_dheight = 0.0f;            // 先关掉速度前馈，排除干扰
         last_Target_height  = Target_height;
+    }
+
+    // ================= 高度力积分项（消除前馈残差 / 摩擦造成的静差） =================
+    //   为什么放这里：本函数 1 kHz 固定调用，dt 恒为 1 ms；MPC_Calculate 被 steady_clock 限速，
+    //   实际周期在 2~2.002 ms 之间抖，不能用来积分。
+    //   作用点：Follow_Gimbal_Control 里 u_out(0) + u_I / u_out(1) + u_I（左加右减，共模）
+    //   增益：Ki = K_h·ω_I，ω_I ≈ ω_h/3；Q_h=2e7/sv=1 时 K_h≈990、ω_h≈7.4 -> Ki=2500
+    //   冻结条件（任一成立则不积）：
+    //     参考在斜坡（误差大且持续，否则必然 windup）
+    //     腾空（腿不受力，积出来的是假的）
+    //     力已接近饱和（|u_out+u_I| > 0.9·150）
+    //     腿在快速伸缩（|dH| > 0.2 m/s，说明是轨迹跟随阶段，不是静差）
+    {
+        const float e_h        = current_ref_height - Now_height;    // 正 = 腿太短，要向上补力
+        const bool  ref_moving = fabsf(current_ref_height - Target_height) > 1.0e-3f;
+        const bool  airborne   = (chassis_fsm_mode == ABOVE_GROUND);
+        const bool  saturating = fabsf(MPC_body.u_out(0) + u_I_height) > 0.9f * 150.0f;
+        const bool  slewing    = fabsf(Now_dheight) > 0.20f;
+
+        if (!(ref_moving || airborne || saturating || slewing))
+        {
+            u_I_height += u_I_height_ki * e_h * 1.0e-3f;
+            if (u_I_height >  u_I_height_lim) u_I_height =  u_I_height_lim;
+            if (u_I_height < -u_I_height_lim) u_I_height = -u_I_height_lim;
+        }
     }
 
     /* ================= 原五次多项式规划（保留备查）=================

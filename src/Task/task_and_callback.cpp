@@ -386,6 +386,8 @@ void Vofa_start()
     robot.Vofa_TCP.send_message.v7 = robot.Chassis.left_leg.Get_F0();    // 左腿实际下发力 [N]
     robot.Vofa_TCP.send_message.v8 = robot.Chassis.Get_mpc_used() ? 1.0f : 0.0f;   // 10 状态 MPC 是否接管
     robot.Vofa_TCP.send_message.v9 = robot.Chassis.MPC_body.RiccatiOK() ? 1.0f : 0.0f;  // 终端代价 F 是否正常
+    robot.Vofa_TCP.send_message.v10 = robot.Chassis.Get_dHeigh();        // 高度变化率 dH [m/s]（已去滤波，看噪声大小）
+    robot.Vofa_TCP.send_message.v11 = robot.Chassis.Get_Height_I();      // 高度环积分项 u_I [N]（看它收敛到多少）
 
     // // 动态力矩边界：轮通道上下界对称，只看上界；髋通道随 F0 / trim 不对称，上下界都看
     // robot.Vofa_TCP.send_message.v0  = robot.Chassis.Get_mpc_u_hi(0);    // T_wl 上界（≈ μ·N·R_w）
