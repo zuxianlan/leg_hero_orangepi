@@ -261,11 +261,13 @@ void Vofa_start()
     // robot.Vofa_TCP.send_message.v0 = robot.INS.yaw;
     // robot.Vofa_TCP.send_message.v1 = robot.INS.pitch;
     // robot.Vofa_TCP.send_message.v2 = robot.INS.roll;
-    // robot.Vofa_TCP.send_message.v3 = robot.mc02_SerialPort.Rx_Data.motor_yaw_angle;
+    //robot.Vofa_TCP.send_message.v0 = robot.mc02_SerialPort.Rx_Data.RC_ctrl.sw[3];
     // robot.Vofa_TCP.send_message.v4 = robot.Chassis.right_leg.Get_theta();
     // robot.Vofa_TCP.send_message.v5 = robot.Chassis.left_leg.Get_theta();
     // robot.Vofa_TCP.send_message.v6 = robot.FSM_Chassis.Get_Now_Status_Serial();
-    // robot.Vofa_TCP.send_message.v7 = robot.RC.axis[2];
+    robot.Vofa_TCP.send_message.v0 = robot.RC.axis[0];
+     robot.Vofa_TCP.send_message.v1 = robot.RC.axis[1];
+      robot.Vofa_TCP.send_message.v2 = robot.RC.axis[2];
     // robot.Vofa_TCP.send_message.v8 = robot.Get_Target_height();
     // robot.Vofa_TCP.send_message.v9 = robot.Chassis.left_leg.Get_L0();
     // robot.Vofa_TCP.send_message.v10 = robot.Chassis.right_leg.Get_L0();
@@ -360,15 +362,15 @@ void Vofa_start()
     // robot.Vofa_TCP.send_message.v0  = robot.Chassis.Get_mpc_N_est(0);   // 左腿 N [N]
     // robot.Vofa_TCP.send_message.v1  = robot.Chassis.Get_mpc_N_est(1);   // 右腿 N [N]
     // MPC 输出力矩，和 v2~v5 放同一张图看是否贴边
-    robot.Vofa_TCP.send_message.v2  = robot.Chassis.Get_T_mpc(0);       // T_wl
-    robot.Vofa_TCP.send_message.v3  = robot.Chassis.Get_T_mpc(1);       // T_wr
-    robot.Vofa_TCP.send_message.v4  = robot.Chassis.Get_T_mpc(2);       // T_bl
-    robot.Vofa_TCP.send_message.v5  = robot.Chassis.Get_T_mpc(3);       // T_br
-    // 求解状态：used=0 表示本拍退回了 LQR；迭代数偏大（几十以上）对应求解耗时尖峰
-    robot.Vofa_TCP.send_message.v6 = robot.Chassis.Get_mpc_used() ? 1.0f : 0.0f;
-    robot.Vofa_TCP.send_message.v7 = static_cast<float>(robot.Chassis.mpc_robot->Iterations());
-    // 跟随云台模式下 QP 失败的累计次数，切换底盘模式时清零
-    robot.Vofa_TCP.send_message.v8 = static_cast<float>(robot.Chassis.Get_mpc_fail_count());
+    // robot.Vofa_TCP.send_message.v2  = robot.Chassis.Get_T_mpc(0);       // T_wl
+    // robot.Vofa_TCP.send_message.v3  = robot.Chassis.Get_T_mpc(1);       // T_wr
+    // robot.Vofa_TCP.send_message.v4  = robot.Chassis.Get_T_mpc(2);       // T_bl
+    // robot.Vofa_TCP.send_message.v5  = robot.Chassis.Get_T_mpc(3);       // T_br
+    // // 求解状态：used=0 表示本拍退回了 LQR；迭代数偏大（几十以上）对应求解耗时尖峰
+    // robot.Vofa_TCP.send_message.v6 = robot.Chassis.Get_mpc_used() ? 1.0f : 0.0f;
+    // robot.Vofa_TCP.send_message.v7 = static_cast<float>(robot.Chassis.mpc_robot->Iterations());
+    // // 跟随云台模式下 QP 失败的累计次数，切换底盘模式时清零
+    // robot.Vofa_TCP.send_message.v8 = static_cast<float>(robot.Chassis.Get_mpc_fail_count());
 
     // // 动态力矩边界：轮通道上下界对称，只看上界；髋通道随 F0 / trim 不对称，上下界都看
     // robot.Vofa_TCP.send_message.v0  = robot.Chassis.Get_mpc_u_hi(0);    // T_wl 上界（≈ μ·N·R_w）

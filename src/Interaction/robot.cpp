@@ -338,7 +338,7 @@ void Robot::Init()
     // Ahrs.enable_gradient_descent(true);
 
 
-    //Vofa_TCP.Init("127.0.0.1", 1346);
+    Vofa_TCP.Init("127.0.0.1", 1346);
 
     FSM_Chassis.robot = this;
     FSM_Chassis.Init(6, NORMAL);
