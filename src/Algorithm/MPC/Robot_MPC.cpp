@@ -26,9 +26,9 @@ constexpr double Rl = 0.33;        // 两轮间距的一半        (m)
 constexpr double lc = 0.037;       // 机体质心到腿部关节距离 (m)
 constexpr double mw = 0.26;        // 单个驱动轮质量        (kg)
 constexpr double ml = 2.6183599;   // 单条腿质量            (kg)
-constexpr double mb = 35.542;      // 机体质量              (kg)
+constexpr double mb = 25.542;      // 机体质量              (kg)
 constexpr double Iw = 7.51e-7;     // 驱动轮转动惯量        (kg·m²)
-constexpr double Ib = 0.960;       // 机体俯仰转动惯量      (kg·m²)
+constexpr double Ib = 0.760;       // 机体俯仰转动惯量      (kg·m²)
 constexpr double Iz = 0.926;       // 整车 yaw 转动惯量     (kg·m²)
 constexpr double kGrav = 9.81;     // 重力加速度（改名避免与成员 g 冲突）
 

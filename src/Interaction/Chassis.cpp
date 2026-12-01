@@ -219,7 +219,7 @@ void class_Chassis::Follow_Gimbal_Control()
     {
         // 腾空状态：关闭摩擦补偿，清零角速度PID输出
         Target_Theta = 0.0;
-        M = 180.0;
+        M = 130.0;
         F_mc = 0.0;
         PID_Omega.Set_Out(0.0);
     }
@@ -227,7 +227,7 @@ void class_Chassis::Follow_Gimbal_Control()
     {
         // 着地状态：根据滤波速度与陀螺仪Z轴角速度计算摩擦补偿力
         Target_Theta = 0.0;
-        M = 180.0;
+        M = 130.0;
         F_mc = Velocity_filter * INS->gyro[2] * 28.0f;
     }
     
