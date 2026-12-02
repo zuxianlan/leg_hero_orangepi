@@ -99,7 +99,7 @@ private:
     float R_leg  = 0.22f;       // 左右腿受力线横向间距/2（横滚力臂）[m]
     float d_l    = 4.0f;        // 单腿沿腿方向等效粘性阻尼 [N s/m]      ★未辨识
     float l_c    = 0.037f;      // 机体质心到腿部关节中心点距离 [m]
-    float m_b    = 35.542f;     // 机体质量 [kg]
+    float m_b    = 25.542f;     // 机体质量 [kg]
     float m_l    = 2.6183599f;  // 单腿质量 [kg]
     float g_n    = 9.81f;       // 重力加速度 [m/s^2]
 

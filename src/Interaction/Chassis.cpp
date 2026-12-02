@@ -284,13 +284,15 @@ void class_Chassis::Follow_Gimbal_Control()
     // ===== 左腿控制量计算 =====
     T_L = T[0];
     left_leg.Set_Tp(T[2]- PID_tp_omega.Get_Out()); 
-    left_leg.Set_F0(MPC_body.u_out(0) - spring_forcel + M / cosf(left_leg.Get_theta()) + Jump_force - F_mc + 5.0f);
+    // u_I_height：高度环积分项（共模）。左腿 F0 向上为正，直接加
+    left_leg.Set_F0(MPC_body.u_out(0) + u_I_height - spring_forcel + M / cosf(left_leg.Get_theta()) + Jump_force - F_mc + 5.0f);
     left_leg.VMC_Calc_2();
 
     // ===== 右腿控制量计算 =====
     T_R = T[1];
     right_leg.Set_Tp(T[3]+ PID_tp_omega.Get_Out());  
-    right_leg.Set_F0(-MPC_body.u_out(1) + spring_forcer - M / cosf(right_leg.Get_theta()) - Jump_force - F_mc - 0.0f);
+    // 右腿 F0 方向镜像（向上为负），所以这里要减
+    right_leg.Set_F0(-(MPC_body.u_out(1) + u_I_height) + spring_forcer - M / cosf(right_leg.Get_theta()) - Jump_force - F_mc - 0.0f);
     right_leg.VMC_Calc_2();
     
     // ===== MPC 动态力矩边界：用本拍刚设好的 F0 / Tp / trim 计算，供下次 MPC 求解 =====
@@ -700,6 +702,17 @@ void class_Chassis::Ground_Detection()
 
 void class_Chassis::MPC_Body_Calc()
 {
+    // ---- 模式切换检测：本函数只在 Follow_Gimbal_Control 里调用，
+    //      距上次调用 >100 ms 说明真正换了模式 -> 清积分项（10 ms 级的手抖不算）----
+    static std::chrono::steady_clock::time_point last_call{};
+    const auto now_tp = std::chrono::steady_clock::now();
+    const double gap = (last_call.time_since_epoch().count() == 0)
+                     ? 1.0e9
+                     : std::chrono::duration<double>(now_tp - last_call).count();
+    last_call = now_tp;
+    const bool mode_switch = (gap > 0.100);
+    if (mode_switch) { u_I_height = 0.0f; }
+
     if (fabs(Target_height - last_Target_height) > 0.001f) 
     {
         height_planner.MoveTo(Now_height, Target_height, Now_dheight, Target_dheight, 0.05f); // 0.5����ɶ���?
@@ -713,6 +726,27 @@ void class_Chassis::MPC_Body_Calc()
     {
         current_ref_height = Target_height;
         current_ref_dheight = 0.0f;
+    }
+
+    // ================= 高度力积分项（消除前馈残差 / 摩擦造成的静差） =================
+    //   放在这里的原因：本函数 1 kHz 固定调用，dt 恒为 1 ms；
+    //   MPC_Calculate 被 steady_clock 限速（~500 Hz），dt 会抖，不能用来积分。
+    //   增益 Ki = K_h·ω_I，ω_I ≈ ω_h/3；Q_h=2e7/R=10 时 K_h≈990、ω_h≈7.4 -> Ki=2500。
+    //   冻结条件（任一成立则不积）：换模式 / 参考在规划 / 腾空 / 力已接近饱和 / 腿在快速伸缩。
+    {
+        const float e_h        = Target_height - Now_height;      // 与 x_ref 用同一个参考
+        const bool  ref_moving = height_planner.is_planning ||
+                                 (fabsf(current_ref_height - Target_height) > 1.0e-3f);
+        const bool  airborne   = (chassis_fsm_mode == ABOVE_GROUND);
+        const bool  saturating = fabsf(MPC_body.u_out(0) + u_I_height) > 0.9f * 150.0f;
+        const bool  slewing    = fabsf(Now_dheight) > 0.20f;
+
+        if (!(mode_switch || ref_moving || airborne || saturating || slewing))
+        {
+            u_I_height += u_I_height_ki * e_h * 1.0e-3f;
+            if (u_I_height >  u_I_height_lim) u_I_height =  u_I_height_lim;
+            if (u_I_height < -u_I_height_lim) u_I_height = -u_I_height_lim;
+        }
     }
 
     MPC_body.x_ref.setZero();
@@ -742,6 +776,8 @@ void class_Chassis::MPC_Body_Calc()
         MPC_body.x_ref(i*4+3) = Target_dheight;
     }
 
+    // 主分支的 4 维模型依赖腿长：每拍把实测腿长喂进去（变化 >2 mm 才整块重建）
+    MPC_body.Set_Leg_Length(left_leg.Get_L0(), right_leg.Get_L0());
     MPC_body.MPC_Calculate();
     
 

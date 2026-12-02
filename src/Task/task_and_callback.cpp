@@ -386,6 +386,11 @@ void Vofa_start()
     // robot.Vofa_TCP.send_message.v3  = robot.Chassis.Get_mpc_u_hi(2);    // T_bl 上界
     // robot.Vofa_TCP.send_message.v4  = robot.Chassis.Get_mpc_u_lo(3);    // T_br 下界
     // robot.Vofa_TCP.send_message.v5  = robot.Chassis.Get_mpc_u_hi(3);    // T_br 上界
+
+    // ===== 4 维 MPC 输出（高度/横滚环，Follow_Gimbal 模式）=====
+    //   u_out 是"修正力"，实际腿力 F0 = u_out + 前馈 + u_I（见 Chassis::Follow_Gimbal_Control）
+    robot.Vofa_TCP.send_message.v10 = robot.Chassis.MPC_body.u_out(0);   // 左腿力修正 [N]
+    robot.Vofa_TCP.send_message.v11 = robot.Chassis.MPC_body.u_out(1);   // 右腿力修正 [N]
 }
 
 float get_mahony_pitch()

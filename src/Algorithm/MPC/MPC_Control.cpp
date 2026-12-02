@@ -74,11 +74,18 @@ namespace {
 
 constexpr int kLegN = 24;
 
-// 速度项终端权重的缩放系数（见 UpdateModel 里的 F' = D·F·D）
-//   1.0 = 不衰减，F 就是真 Riccati 解，闭环 ζ≈0.70（LQR 给出，与 Q/R 无关）
-//   0.5 = 刚度砍 48%、阻尼增益砍 74%，ζ 掉到 0.25（1 Hz 欠阻尼振铃）—— 已不推荐
-//   注意：sv≠1 时 F 不再是 cost-to-go，u0 也就不再等于 LQR 增益，只能当"阻尼旋钮"用
-constexpr double F_VEL_SCALE = 1.0;
+// 终端代价 F 的整体缩放系数（见 UpdateModel 里的 F = F_SCALE · P）
+//   1.0 = 原样使用 Riccati 解：F 就是 cost-to-go，u0 ≈ 无穷时域 LQR 增益（ζ≈0.70）
+//   <1  = 缩短"等效预测时域"，闭环整体变软（位置/速度/交叉项一起软）
+//   >1  = 比 LQR 更激进（终端罚得更重），一直有效，不会饱和
+//   注意 1：这是"整体缩放"，不是只压微分项；它不改 Q/R 的比值，只改终端项权重
+//   注意 2：实测增益 K ∝ F_SCALE^0.65 左右（L=0.18, Q_h=2e7/ R=10）：
+//           F_SCALE  0.2    0.5    1.0    2.0    5.0
+//           K_h      270    581    990   1561   2469
+//           K_roll  -358   -689  -1056  -1484  -2076
+//   ★ 安全下限：F_SCALE 低于 ~0.15 时 K_roll < k_α/0.435 ≈ 244 N/rad，横滚环连"站住"都不够，
+//     建议不要低于 0.2。
+constexpr double F_SCALE = 1.0;
 
 // 第一列：腿长 L [m]；第二列：轮心到腿质心距离 l_w [m]
 constexpr double kLegL[kLegN] = {
@@ -546,16 +553,12 @@ void MPC_Controller::UpdateModel(double L_l, double L_r)
             P_riccati_ = P;        // 热启动用未缩放的原解
             riccati_ok_ = (rel < 1e-3);
 
-            // ---- 速度项终端权重做相似变换：F' = D·F·D，D = diag(1, sv, 1, sv) ----
-            // 目的：压低速度反馈增益（抑制 IMU / 编码器噪声），而位置刚度基本不掉。
-            // 必须用 D·F·D 而不是只改对角元：只改对角会破坏 F 的半正定性（det 变负），
-            // QP 的 H 随之不定，qpOASES 直接失败。
-            //   sv=1.0  -> K_dh 212, ζ 0.65（不衰减）
-            //   sv=0.5  -> K_dh 102, ζ 0.34（推荐起点）
-            //   sv=0.3  -> K_dh  62, ζ 0.22（再低会明显过冲）
-            const double sv = F_VEL_SCALE;
-            F(0, 1) *= sv;        F(1, 0) *= sv;        F(1, 1) *= sv * sv;
-            F(2, 3) *= sv;        F(3, 2) *= sv;        F(3, 3) *= sv * sv;
+            // ---- 终端代价整体缩放：F ← F_SCALE · P ----
+            //   一个系数同时缩放 F 的 16 个元素（位置/速度/交叉项一起），
+            //   不改 Q/R 的比值、不改 F 的半正定性（F_SCALE>0 时正定性保持）。
+            //   1.0 = cost-to-go（等价无穷时域 LQR）；<1 等效缩短预测时域、整体变软。
+            //   F_SCALE=0 时仍会保留 15 步 stage cost，所以不是零增益。
+            F *= F_SCALE;
         }
         else
         {

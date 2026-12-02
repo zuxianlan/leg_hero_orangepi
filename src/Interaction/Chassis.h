@@ -147,6 +147,8 @@ public:
     inline bool Get_above_flag_l()                                     { return above_flag_l; }
     inline bool Get_above_flag_r()                                     { return above_flag_r; }
     inline float Get_Heigh()                                           { return Now_height; }
+    inline float Get_dHeigh()                                          { return Now_dheight; }  // 高度变化率 [m/s]（未滤波，遥测用）
+    inline float Get_Height_I()                                        { return u_I_height; }   // 高度环积分项 [N]（遥测用）
     inline float Get_average_speed()                                   { return average_speed; }
     inline bool  Get_slip_active()                                     { return slip_active; }
     inline float Get_v_filter()                                        { return kf.x_hat(0); }
@@ -207,7 +209,14 @@ private:
     float yaw = 0;
 
     float Now_height = 0;
-    float Now_dheight = 0;
+    float Now_dheight = 0;        // 高度变化率 [m/s]：直接用实测 dL0，不做低通
+
+    // ===== 4 维 MPC 高度环积分项：消除前馈残差/摩擦造成的静差 =====
+    //   只在 MPC_Body_Calc（1 kHz，固定 dt=1ms）里更新；不放进 MPC_Calculate（那里被限速，dt 会抖）
+    //   Ki = K_h·ω_I，ω_I ≈ ω_h/3；Q_h=2e7、R=10 时 K_h≈990 N/m、ω_h≈7.4 rad/s
+    float u_I_height      = 0.0f;     // 左右腿共模力修正 [N]（左腿 +，右腿 −）
+    float u_I_height_ki   = 2500.0f;  // 积分增益 [N/(m·s)]
+    float u_I_height_lim  = 40.0f;    // 积分项限幅 [N]，只需补残差
 
     float Velocity_filter = 0; 
     float X_filter = 0; 
