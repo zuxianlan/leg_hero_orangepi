@@ -10,42 +10,51 @@
 
 /**
  * ============================================================================
- * 线性 MPC 实现说明
+ * 线性 MPC 实现说明（带 Δu 代价的增广形式）
  * ----------------------------------------------------------------------------
- * 1. 离散模型
+ * 1. 离散模型（原始 4 维）
  *      x_{k+1} = A*x_k + B*u_k
  *
- * 2. 预测方程（把状态展开、消元）
- *      X = M*x0 + C*U
- *      X     : (N+1)*n = 64 维，未来 N+1 步状态
- *      U     : N*p     = 30 维，未来 N 步控制
- *      M     : (N+1)n x n  = 64 x 4
- *      C     : (N+1)n x Np = 64 x 30
+ *    增广：z_k = [x_k; u_{k-1}]（6 维），输入 Δu_k = u_k - u_{k-1}
+ *      z_{k+1} = Aa*z_k + Ba*Δu_k
+ *      Aa = [A  B]     Ba = [B]
+ *           [0  I]          [I]
+ *
+ *    为什么要 Δu：原来的 u = -K x 是纯静态增益，1 Hz 和 50 Hz 的扰动都按同样的
+ *    K_h≈990 N/m、K_dh≈157 N·s/m 打到腿力上，激起轮/胎/连杆的高频模态（上下震）。
+ *    加 Rd·Δu² 以后控制器自带一个低通（Rd=1e3 时约 8 Hz 滚降），
+ *    低频刚度基本不变，30~50 Hz 的增益降到 1/4~1/6。
+ *
+ * 2. 预测方程
+ *      Z = M*z0 + C*ΔU
+ *      Z  : (N+1)*na = 96 维     M : 96 x 6     C : 96 x 30
  *
  * 3. 代价函数
- *      J = (X - X_ref)' * Q_bar * (X - X_ref) + U' * R_bar * U
- *        = U'*(C'*Q_bar*C + R_bar)*U
- *          + 2*(C'*Q_bar*(M*x0 - X_ref))'*U + 常数
+ *      J = Σ_{k=0}^{N-1} [ (z_k - zr_k)' Qa (z_k - zr_k) + Δu_k' Rd Δu_k ]
+ *          + (z_N - zr_N)' F (z_N - zr_N)
+ *      Qa = blkdiag(Q, R)：Q 罚状态误差，R 罚绝对力（与改动前同一组 Q/R）
+ *      zr_k = [x_ref_k; 0]
+ *      F  = 增广系统 (Aa, Ba, Qa, Rd) 的离散 Riccati 解
+ *      => 无约束时与"带 Δu 代价的无穷时域 LQR"完全相同
  *
- * 4. 标准 QP
- *      min  1/2 * U'*H*U + g'*U
- *      s.t. lb <= U <= ub
- *      H = 2*(C'*Q_bar*C + R_bar)
- *      g = 2*C'*Q_bar*(M*x0 - X_ref)
- *
- *    注意：本文件为了少一次乘法，H/g 都没有乘 2。
- *    这等价于把整个目标函数乘了 1/2，最优解 U* 不变。
+ * 4. QP 变量仍取绝对控制量 U（这样约束仍只有上下界，不需要一般约束）
+ *      ΔU = D*U - E*u_prev
+ *        D：块下二对角（对角 I、次对角 -I），E = [I; 0; ...; 0]
+ *      min 1/2 U'HU + g'U,   s.t. lb <= U <= ub
+ *      Hd = C'*Q_bar*C + R_bar               （ΔU 空间的 Hessian）
+ *      H  = D'*Hd*D
+ *      g  = D'*C'*Q_bar*(M*z0 - Z_ref) - D'*Hd*E*u_prev
+ *    H/g 没有乘 2，等价于整个目标函数乘 1/2，最优解不变。
  *
  * 5. 求解
  *      第一次：qp.init(H, g, nullptr, lb, ub, nullptr, nullptr, nWSR)
- *      之后：  qp.hotstart(g, lb, ub, nullptr, nullptr, nWSR)
- *      然后：  qp.getPrimalSolution(u_out)
+ *      之后：  qp.hotstart(H, g, nullptr, lb, ub, nullptr, nullptr, nWSR)
+ *      然后：  qp.getPrimalSolution(u_out)，u_out 是绝对力序列，接口不变
  *
  * 6. 本项目维度
- *      n=4, p=2, N=15
- *      M: 64x4, C: 64x30, Q_bar: 64x64, R_bar: 30x30
+ *      n=4, p=2, na=6, N=15
+ *      M: 96x6, C: 96x30, Q_bar: 96x96, R_bar: 30x30
  *      H: 30x30, g: 30, lb/ub: 30
- *      QP 变量 30 个，约束只有 30 个上下界，没有一般约束。
  * ============================================================================
  */
 /* Includes ------------------------------------------------------------------*/
@@ -165,15 +174,32 @@ void MPC_Controller::MPC_Init()
          0.0, 0.0, 2.0e7, 0.0,
          0.0, 0.0, 0.0, 1.0e3;
 
-    // 终端权重 F：★不要在这里调★
-    F = Q;
-
     // 控制权重 R：左右腿力惩罚 ★带宽旋钮
     //   F 改成 Riccati 解以后，同样的 Q 会让增益跳 3~6 倍，所以这里从 0.9 提到 10，
     //   把高度闭环带宽拉回原来的量级（实测 K_h 2267 N/m，ω_n≈7.9 rad/s，ζ≈0.66）。
     //   实车若仍抖 -> R 继续加大（30/60）；若偏软 -> R 减小（3/1）。
     R << 10.0, 0.0,
          0.0, 10.0;
+
+    // 控制量变化率权重 Rd：罚 Δu = u_k - u_{k-1}（每步 = dt_mpc = 2 ms）★高频增益旋钮
+    //   相当于给 MPC 输出加了一个"它自己知道"的低通：低频刚度基本不变，高频增益下降。
+    //   离线计算（L=0.18、上面的 Q/R），等效增益 |dF/dh|、|dF/ddh| 随频率：
+    //     Rd     新增实极点   1Hz        10Hz       30Hz       50Hz
+    //     0(原)  -           988/157    988/157    988/157    988/157
+    //     1e2    -157 rad/s  928/152    871/143    624/102    448/73
+    //     1e3    -50 rad/s   802/141    567/100    253/45     159/28
+    //     1e4    -17 rad/s   562/117    231/48     84/17      51/11
+    //   原来两对闭环极点（-10±8.5j、-6.2±6.2j）在 Rd≤1e3 时基本不动。
+    //   还抖 -> 加大（3e3 / 1e4）；响应太肉、跟不上 -> 减小（3e2 / 1e2）。
+    //   注意：Rd 的含义与 dt_mpc 绑定，改 dt_mpc 后要重新调。
+    Rd << 1.0e3, 0.0,
+          0.0, 1.0e3;
+
+    // 终端权重 F（6x6，增广系统）：★不要在这里调★
+    //   这里只是占位 blkdiag(Q, R)，UpdateModel 会用增广 Riccati 解覆盖
+    F = MatrixXd::Zero(na, na);
+    F.block(0, 0, n, n) = Q;
+    F.block(n, n, p, p) = R;
 
     // 4 维模型（横滚/高度）由腿长决定：先按标称腿长建一次，之后随腿长在线重建
     UpdateModel(0.18, 0.18);
@@ -189,7 +215,7 @@ void MPC_Controller::MPC_Init()
  * @param y 输出维度（本项目未使用，传 0）
  * @param N 预测步数（本项目 15）
  */
-MPC_Controller::MPC_Controller(const int n, const int p, const int y, const int N) : n(n), p(p), y(y), N(N)
+MPC_Controller::MPC_Controller(const int n, const int p, const int y, const int N) : n(n), p(p), y(y), N(N), na(n + p)
 {
     // x0：当前状态
     x = VectorXd::Zero(n);
@@ -203,9 +229,10 @@ MPC_Controller::MPC_Controller(const int n, const int p, const int y, const int 
     B = MatrixXd::Zero(n, p);
     Q = MatrixXd::Zero(n, n);
     R = MatrixXd::Zero(p, p);
-    F = MatrixXd::Zero(n, n);
-    // 块对角权重矩阵
-    Q_bar = MatrixXd::Identity((N + 1) * n, (N + 1) * n);
+    Rd = MatrixXd::Zero(p, p);
+    F = MatrixXd::Zero(na, na);
+    // 块对角权重矩阵（增广状态）
+    Q_bar = MatrixXd::Identity((N + 1) * na, (N + 1) * na);
     R_bar = MatrixXd::Zero(N * p, N * p);
 
     // 约束向量
@@ -214,13 +241,17 @@ MPC_Controller::MPC_Controller(const int n, const int p, const int y, const int 
     u_min = VectorXd::Zero(p);
     u_max = VectorXd::Zero(p);
 
-    // 预测矩阵
-    M = MatrixXd::Zero((N + 1) * n, n);
-    C = MatrixXd::Zero((N + 1) * n, N * p);
+    // 预测矩阵（增广系统）
+    M = MatrixXd::Zero((N + 1) * na, na);
+    C = MatrixXd::Zero((N + 1) * na, N * p);
 
     // QP 数据
     H = MatrixXd::Zero(N * p, N * p);
     g = VectorXd::Zero(N * p);
+    GtQ = MatrixXd::Zero(N * p, (N + 1) * na);
+    GuE = MatrixXd::Zero(N * p, p);
+    z0 = VectorXd::Zero(na);
+    z_ref = VectorXd::Zero((N + 1) * na);
     // 约束数据；当前只用 lb/ub
     A_mat = MatrixXd::Zero(N * (n + p), n + p);
     lb = VectorXd::Zero(N * (p));
@@ -258,103 +289,128 @@ void MPC_Controller::Set_x(const VectorXd& x_)
 }
 
 /**
- * @brief 构建预测矩阵 M 和 C
+ * @brief 构建增广预测矩阵 M 和 C
  *
+ * 增广系统 z=[x; u_prev]，输入 Δu：
+ *     Aa = [A B; 0 I]，Ba = [B; I]
  * 预测方程：
- *     X = M*x0 + C*U
+ *     Z = M*z0 + C*ΔU
+ *     M_i     = Aa^i                      (i=0..N)
+ *     C_{i,j} = Aa^(i-j-1) * Ba           (i=1..N, j=0..i-1)
  *
- * M 的第 i 个块（i=0..N）：
- *     M_i = A^i
- *
- * C 的第 i 行块、第 j 列块（i=1..N, j=0..i-1）：
- *     C_{i,j} = A^(i-j-1) * B
- *
- * 维度：
- *     M: (N+1)n x n  = 64 x 4
- *     C: (N+1)n x Np = 64 x 30
- *
- * 这两个矩阵只与 A/B/N 有关，初始化时算一次即可。
+ * 维度：M: (N+1)na x na = 96 x 6，C: (N+1)na x Np = 96 x 30
+ * 只与 A/B/N 有关，腿长变化重建模型时调用。
  */
 void MPC_Controller::BuildPredictionMatrices()
 {
+    MatrixXd Aa = MatrixXd::Zero(na, na);
+    Aa.block(0, 0, n, n) = A;
+    Aa.block(0, n, n, p) = B;
+    Aa.block(n, n, p, p).setIdentity();
 
-    // M 的第 0 块 = I
-    M.block(0, 0, n, n) = MatrixXd::Identity(n, n);
+    MatrixXd Ba = MatrixXd::Zero(na, p);
+    Ba.block(0, 0, n, p) = B;
+    Ba.block(n, 0, p, p).setIdentity();
+
+    // M 的第 0 块 = I，M_i = Aa * M_{i-1}
+    M.block(0, 0, na, na).setIdentity();
     for (int i = 1; i <= N; i++)
     {
-        // M_i = A * M_{i-1}
-        M.block(i * n, 0, n, n) = A * M.block((i - 1) * n, 0, n, n);
+        M.block(i * na, 0, na, na) = Aa * M.block((i - 1) * na, 0, na, na);
     }
 
-    // C 的第 0 行块为 0
+    // C_{i,j} = Aa^(i-j-1) * Ba = M_{i-j-1} * Ba
     C.setZero();
     for (int i = 1; i <= N; i++)
     {
         for (int j = 0; j < i; j++)
         {
-
-            // A^(i-j-1)
-            MatrixXd A_pow = MatrixXd::Identity(n, n);
-            for(int k=0; k < (i-j-1); k++) A_pow = A * A_pow;
-            
-            // C_{i,j} = A^(i-j-1) * B
-            C.block(i * n, j * p, n, p) = A_pow * B;
+            C.block(i * na, j * p, na, p) = M.block((i - j - 1) * na, 0, na, na) * Ba;
         }
     }
 }
 
 /**
- * @brief 构建 Q_bar、R_bar 和 QP Hessian H
+ * @brief 构建 Q_bar、R_bar、QP Hessian H，以及梯度用的预存项 GtQ / GuE
  *
- * Q_bar = blkdiag(Q, Q, ..., Q, F)   // 前 N 块 Q，最后一块终端权重 F
- * R_bar = blkdiag(R, R, ..., R)      // N 块 R
- * H     = C' * Q_bar * C + R_bar     // 30 x 30
+ * Q_bar = blkdiag(Qa, ..., Qa, F)，Qa = blkdiag(Q, R)   // 前 N 块 Qa，最后一块终端 F
+ * R_bar = blkdiag(Rd, ..., Rd)                          // N 块 Δu 权重
+ * Hd    = C' * Q_bar * C + R_bar                        // ΔU 空间
  *
- * 注意：标准 QP 的 H 通常还要乘 2；这里没乘，
- * 等价于把目标函数整体缩放 1/2，不影响最优解。
+ * 换回绝对量 U：ΔU = D*U - E*u_prev
+ *     H   = D' * Hd * D
+ *     GtQ = D' * C' * Q_bar
+ *     GuE = D' * Hd * E
+ * D 是块下二对角（对角 I、次对角 -I），E = [I; 0; ...; 0]。
+ * 这里不显式建 D，直接用"相邻块相减"实现 D' 左乘和 D 右乘。
  *
- * H 只与 A/B/Q/R/F 有关，初始化时算一次即可。
+ * H/g 没有乘 2，等价于目标函数整体缩放 1/2，不影响最优解。
  */
 void MPC_Controller::BuildHessianMatrices()
 {
-    Q_bar.setZero(); 
+    MatrixXd Qa = MatrixXd::Zero(na, na);
+    Qa.block(0, 0, n, n) = Q;
+    Qa.block(n, n, p, p) = R;
+
+    Q_bar.setZero();
     for (int i = 0; i < N; i++)
     {
-        // 前 N 块 Q
-        Q_bar.block(i * n, i * n, n, n) = Q;
+        Q_bar.block(i * na, i * na, na, na) = Qa;
     }
-    // 第 N 块终端权重 F
-    Q_bar.block(N * n, N * n, n, n) = F; 
+    Q_bar.block(N * na, N * na, na, na) = F;
 
     R_bar.setZero();
     for (int i = 0; i < N; i++)
     {
-        // 每步控制权重 R
-        R_bar.block(i * p, i * p, p, p) = R;
+        R_bar.block(i * p, i * p, p, p) = Rd;
     }
 
-    // H = C'QbarC + Rbar
-    H = (C.transpose() * Q_bar * C) + R_bar;
+    const MatrixXd CtQ = C.transpose() * Q_bar;     // Np x (N+1)na
+    const MatrixXd Hd  = CtQ * C + R_bar;           // Np x Np
+
+    // D' * X：第 j 行块 = X_j - X_{j+1}（最后一块 = X_{N-1}）
+    auto DtMul = [this](const MatrixXd& X) {
+        MatrixXd Y = X;
+        for (int j = 0; j < N - 1; j++)
+            Y.middleRows(j * p, p) -= X.middleRows((j + 1) * p, p);
+        return Y;
+    };
+    // X * D：第 j 列块 = X_j - X_{j+1}（最后一块 = X_{N-1}）
+    auto MulD = [this](const MatrixXd& X) {
+        MatrixXd Y = X;
+        for (int j = 0; j < N - 1; j++)
+            Y.middleCols(j * p, p) -= X.middleCols((j + 1) * p, p);
+        return Y;
+    };
+
+    H = MulD(DtMul(Hd));
+    H = 0.5 * (H + H.transpose());                  // 消掉舍入造成的非对称
+    GtQ = DtMul(CtQ);
+    GuE = DtMul(Hd.leftCols(p));                    // Hd * E = Hd 的前 p 列
 }
 
 
 /**
  * @brief 构建 QP 梯度 g
  *
- * g = C' * Q_bar * (M*x0 - x_ref)
+ * z0    = [x; u_prev]
+ * Z_ref = [x_ref_k; 0]，k=0..N
+ * g     = GtQ*(M*z0 - Z_ref) - GuE*u_prev
  *
- * M*x0 是“未来 N+1 步在控制量为 0 时的自由响应”，
- * 减去 x_ref 后是自由响应误差；C' * Q_bar 把它映射到控制空间。
- *
- * 维度：g = 30 x 1
- * 该函数每个控制周期都要调用，因为 x0 和 x_ref 会变。
- *
- * 注意：标准形式 g 还要乘 2；这里没乘，与 H 的缩放保持一致。
+ * 维度：g = 30 x 1，每个控制周期调用（x0 / x_ref / u_prev 会变）。
  */
 void MPC_Controller::BuildGradientVector()
 {
-    // g = C'Qbar(Mx - xref)
-    g = C.transpose() * Q_bar * (M * x - x_ref);
+    z0.head(n) = x;
+    z0.tail(p) = last_control;
+
+    z_ref.setZero();
+    for (int i = 0; i <= N; i++)
+    {
+        z_ref.segment(i * na, n) = x_ref.segment(i * n, n);
+    }
+
+    g = GtQ * (M * z0 - z_ref) - GuE * last_control;
 }
 
 /**
@@ -511,53 +567,64 @@ void MPC_Controller::UpdateModel(double L_l, double L_r)
     A = Ad;
     B = Bd;
 
-    // ---- 终端代价 F：取离散 Riccati 解 P（无穷时域最优 cost-to-go）----
-    //  P = Q + A'PA - A'PB(R + B'PB)^-1 B'PA
+    // ---- 终端代价 F：取增广系统的离散 Riccati 解 P（无穷时域最优 cost-to-go）----
+    //  增广 z=[x; u_prev]、输入 Δu：Aa=[A B;0 I]，Ba=[B;I]，Qa=blkdiag(Q,R)，Ra=Rd
+    //  P = Qa + Aa'PAa - Aa'PBa(Rd + Ba'PBa)^-1 Ba'PAa
     //  作用：
-    //    1) 无约束时 MPC 的解 = 无穷时域 LQR，F 不再是调参量
-    //    2) 闭环阻尼由 Q/R 决定（本例 ζ≈0.66），不再靠终端权重硬撑
-    //    3) N 可以缩短（F 已经是真实 cost-to-go），而且换 dt 时增益基本不变
+    //    1) 无约束时 MPC 的解 = 带 Δu 代价的无穷时域 LQR，F 不是调参量
+    //    2) 闭环阻尼由 Q/R/Rd 决定，不靠终端权重硬撑
+    //    3) N 只在约束（±150 N）起作用时才影响结果
     {
-        // 全部用固定尺寸矩阵：避免每轮迭代的堆分配（动态矩阵版要 150us，固定版只要几 us）
-        const Eigen::Matrix4d Af = A.cast<double>();
-        const Eigen::Matrix<double, 4, 2> Bf = B.cast<double>();
-        const Eigen::Matrix4d Qf = Q.cast<double>();
-        const Eigen::Matrix2d Rf = R.cast<double>();
+        using Mat6  = Eigen::Matrix<double, 6, 6>;
+        using Mat62 = Eigen::Matrix<double, 6, 2>;
+        using Mat26 = Eigen::Matrix<double, 2, 6>;
+
+        // 全部用固定尺寸矩阵：避免每轮迭代的堆分配
+        Mat6 Af = Mat6::Zero();
+        Af.block<4, 4>(0, 0) = A;
+        Af.block<4, 2>(0, 4) = B;
+        Af.block<2, 2>(4, 4).setIdentity();
+
+        Mat62 Bf = Mat62::Zero();
+        Bf.block<4, 2>(0, 0) = B;
+        Bf.block<2, 2>(4, 0).setIdentity();
+
+        Mat6 Qf = Mat6::Zero();
+        Qf.block<4, 4>(0, 0) = Q;
+        Qf.block<2, 2>(4, 4) = R;
+        const Eigen::Matrix2d Rf = Rd;
 
         // 用上一次的解热启动（腿长变化很慢，通常几次迭代就够）
-        Eigen::Matrix4d P = Qf;
-        if (P_riccati_.rows() == 4) P = P_riccati_;   // 热启动
+        const bool warm = (P_riccati_.rows() == 6);
+        Mat6 P = warm ? Mat6(P_riccati_) : Qf;
         double rel = 1.0;
 
-        for (int it = 0; it < (P_riccati_.rows() == 4 ? 80 : 400); ++it)
+        for (int it = 0; it < (warm ? 80 : 1000); ++it)
         {
-            const Eigen::Matrix<double, 2, 4> BtP = Bf.transpose() * P;
-            const Eigen::Matrix2d S   = Rf + BtP * Bf;
-            const Eigen::Matrix<double, 2, 4> Kk  = S.ldlt().solve(BtP * Af);
-            const Eigen::Matrix4d Acl = Af - Bf * Kk;
-            const Eigen::Matrix4d Pn  = Qf + Acl.transpose() * P * Acl
-                                           + Kk.transpose() * Rf * Kk;
+            const Mat26 BtP = Bf.transpose() * P;
+            const Eigen::Matrix2d S = Rf + BtP * Bf;
+            const Mat26 Kk  = S.ldlt().solve(BtP * Af);
+            const Mat6  Acl = Af - Bf * Kk;
+            const Mat6  Pn  = Qf + Acl.transpose() * P * Acl
+                                 + Kk.transpose() * Rf * Kk;
 
             const double err = (Pn - P).cwiseAbs().maxCoeff();
             const double sc  = 1.0 + P.cwiseAbs().maxCoeff();
-            P = Pn;
+            P = 0.5 * (Pn + Pn.transpose());
             rel = err / sc;
 
-            // P 的量级 1e9，双精度下限约 1e-6；1e-4 的相对误差对增益的影响 <0.01%，足够
+            // P 的量级 1e9；1e-4 的相对误差对增益的影响 <0.5%，足够
             if (rel < 1e-4) break;
         }
 
         if (P.allFinite())
         {
-            F = P;                 // ★ 终端代价 = Riccati 解
+            F = P;                 // ★ 终端代价 = 增广 Riccati 解
             P_riccati_ = P;        // 热启动用未缩放的原解
             riccati_ok_ = (rel < 1e-3);
 
             // ---- 终端代价整体缩放：F ← F_SCALE · P ----
-            //   一个系数同时缩放 F 的 16 个元素（位置/速度/交叉项一起），
-            //   不改 Q/R 的比值、不改 F 的半正定性（F_SCALE>0 时正定性保持）。
             //   1.0 = cost-to-go（等价无穷时域 LQR）；<1 等效缩短预测时域、整体变软。
-            //   F_SCALE=0 时仍会保留 15 步 stage cost，所以不是零增益。
             F *= F_SCALE;
         }
         else
@@ -652,8 +719,14 @@ void MPC_Controller::MPC_Calculate()
         initialize_qp();
     }
 
-    // 30 维最优解写入 u_out
+    // 30 维最优解写入 u_out（绝对力序列，与改动前接口一致）
     qp.getPrimalSolution(u_out.data());
+
+    // 记下本拍实际输出的 u0，作为下一拍 Δu 的基准 u_prev
+    if (u_out.topRows(p).allFinite())
+    {
+        last_control = u_out.topRows(p);
+    }
 
     // 下周期可以 hotstart
     is_initialized = true;

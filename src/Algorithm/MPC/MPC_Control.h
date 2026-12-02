@@ -30,13 +30,14 @@ public:
     Eigen::VectorXd x_ref;
     Eigen::MatrixXd u_out;
 
-    Eigen::MatrixXd A; 
-    Eigen::MatrixXd B; 
-    Eigen::MatrixXd Q; 
-    Eigen::MatrixXd R; 
-    Eigen::MatrixXd F; 
-    Eigen::MatrixXd Q_bar;
-    Eigen::MatrixXd R_bar;
+    Eigen::MatrixXd A;      // 4x4 原始离散模型
+    Eigen::MatrixXd B;      // 4x2
+    Eigen::MatrixXd Q;      // 4x4 状态权重
+    Eigen::MatrixXd R;      // 2x2 控制量（绝对值）权重
+    Eigen::MatrixXd Rd;     // 2x2 控制量变化率 Δu 权重（每步 = dt_mpc）★高频增益旋钮
+    Eigen::MatrixXd F;      // 6x6 增广系统 [x; u_prev] 的终端代价（= 增广 Riccati 解）
+    Eigen::MatrixXd Q_bar;  // 增广状态权重 blkdiag(Qa,...,Qa,F)，Qa = blkdiag(Q, R)
+    Eigen::MatrixXd R_bar;  // blkdiag(Rd,...,Rd)
 
     Eigen::VectorXd u_min;
     Eigen::VectorXd u_max;
@@ -73,15 +74,24 @@ private:
     int n; 
     int p; 
     int y;
-    int N; 
+    int N;
+    int na;                 // 增广状态维度 = n + p（[x; u_prev]）
     int is_initialized;
     int solver_iterations{};
 
     qpOASES::SQProblem qp;
     qpOASES::returnValue solver_status;
 
-    Eigen::MatrixXd M; 
-    Eigen::MatrixXd C; 
+    // 增广系统 z=[x; u_prev]，输入 Δu：Z = M*z0 + C*ΔU
+    Eigen::MatrixXd M;      // (N+1)na x na
+    Eigen::MatrixXd C;      // (N+1)na x Np
+
+    // QP 决策变量仍是绝对控制量 U（只有上下界约束），ΔU = D*U - E*u_prev
+    //   g = GtQ*(M*z0 - Z_ref) - GuE*u_prev
+    Eigen::MatrixXd GtQ;    // Np x (N+1)na：D' C' Q_bar
+    Eigen::MatrixXd GuE;    // Np x p      ：D' Hd E
+    Eigen::VectorXd z0;     // na：[x; u_prev]
+    Eigen::VectorXd z_ref;  // (N+1)na：[x_ref_k; 0]
 
     Eigen::MatrixXd H; 
     Eigen::VectorXd g; 
@@ -91,7 +101,7 @@ private:
     Eigen::VectorXd lba;
     Eigen::VectorXd uba;
 
-    Eigen::VectorXd last_control;
+    Eigen::VectorXd last_control;   // 上一拍实际输出的 u0（= u_prev，不含 Chassis 里的 u_I_height）
 
     // ===== 4 维模型参数（来自 HerKules_VOCAL_SJ_LQR_v5_14dim.m 的 Step 1.5）=====
     float dt_mpc = 0.002f;      // 离散步长 [s]，必须与实际求解周期一致
@@ -107,7 +117,7 @@ private:
     double model_l_ = 0.0, model_r_ = 0.0;  // 当前模型所用腿长
     bool   model_ready_ = false;            // 模型是否已建立
     bool   riccati_ok_  = false;            // F=Riccati 解是否收敛
-    Eigen::MatrixXd P_riccati_;             // 上解出的 Riccati 解（热启动用）
+    Eigen::MatrixXd P_riccati_;             // 上次解出的增广 Riccati 解 6x6（热启动用）
     bool   solved_once_ = false;            // 是否已经求解过至少一次
     std::chrono::steady_clock::time_point last_solve_{};  // 上次求解时刻（按模型周期限速）
 
