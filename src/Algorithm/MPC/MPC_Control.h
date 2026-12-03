@@ -95,11 +95,13 @@ private:
 
     Eigen::MatrixXd H; 
     Eigen::VectorXd g; 
-    Eigen::MatrixXd A_mat; 
+    // Δu 硬约束矩阵 |u_k - u_{k-1}| <= du（行优先，qpOASES 要行优先存储）
+    Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor> A_mat;
     Eigen::VectorXd lb;
     Eigen::VectorXd ub;
-    Eigen::VectorXd lba;
+    Eigen::VectorXd lba;    // 本实现里 Δu 行只用上界（lba = -1e20）
     Eigen::VectorXd uba;
+    Eigen::VectorXd du;     // 每步允许的力矩变化量 [N]（= dt_mpc 内的 Δu 上限）
 
     Eigen::VectorXd last_control;   // 上一拍实际输出的 u0（= u_prev，不含 Chassis 里的 u_I_height）
 

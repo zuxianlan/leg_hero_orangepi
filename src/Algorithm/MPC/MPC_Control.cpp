@@ -37,24 +37,29 @@
  *      F  = 增广系统 (Aa, Ba, Qa, Rd) 的离散 Riccati 解
  *      => 无约束时与"带 Δu 代价的无穷时域 LQR"完全相同
  *
- * 4. QP 变量仍取绝对控制量 U（这样约束仍只有上下界，不需要一般约束）
+ * 4. QP 变量仍取绝对控制量 U
  *      ΔU = D*U - E*u_prev
  *        D：块下二对角（对角 I、次对角 -I），E = [I; 0; ...; 0]
- *      min 1/2 U'HU + g'U,   s.t. lb <= U <= ub
+ *      min 1/2 U'HU + g'U
+ *      s.t. lb <= U <= ub                    （力矩盒 ±150 N）
+ *           |D*U - E*u_prev| <= du          （Δu 硬约束，2*N*p 行一般约束）
  *      Hd = C'*Q_bar*C + R_bar               （ΔU 空间的 Hessian）
  *      H  = D'*Hd*D
  *      g  = D'*C'*Q_bar*(M*z0 - Z_ref) - D'*Hd*E*u_prev
  *    H/g 没有乘 2，等价于整个目标函数乘 1/2，最优解不变。
  *
+ *    为什么要 Δu 硬约束：Rd 那种"软惩罚"会连小信号一起拖慢；硬约束只在
+ *    大误差时生效（u_prev 必在盒内 -> Δu=0 永远可行，不会不可行）。
+ *
  * 5. 求解
- *      第一次：qp.init(H, g, nullptr, lb, ub, nullptr, nullptr, nWSR)
- *      之后：  qp.hotstart(H, g, nullptr, lb, ub, nullptr, nullptr, nWSR)
+ *      第一次：qp.init(H, g, A, lb, ub, lbA, ubA, nWSR)
+ *      之后：  qp.hotstart(H, g, A, lb, ub, lbA, ubA, nWSR)
  *      然后：  qp.getPrimalSolution(u_out)，u_out 是绝对力序列，接口不变
  *
  * 6. 本项目维度
  *      n=4, p=2, na=6, N=15
  *      M: 96x6, C: 96x30, Q_bar: 96x96, R_bar: 30x30
- *      H: 30x30, g: 30, lb/ub: 30
+ *      H: 30x30, g: 30, lb/ub: 30, A_mat: 60x30, lbA/ubA: 60
  * ============================================================================
  */
 /* Includes ------------------------------------------------------------------*/
@@ -184,25 +189,44 @@ void MPC_Controller::MPC_Init()
     R << 1.0, 0.0,
          0.0, 1.0;
 
-    // 控制量变化率权重 Rd：罚 Δu = u_k - u_{k-1}（每步 = dt_mpc = 2 ms）★高频增益旋钮
-    //   相当于给 MPC 输出加了一个"它自己知道"的低通：低频刚度基本不变，高频增益下降。
-    //   离线计算（L=0.18、上面的 Q/R），等效增益 |dF/dh|、|dF/ddh| 随频率：
+    // 控制量变化率权重 Rd：罚 Δu = u_k − u_{k−1}（每步 = dt_mpc = 2 ms）
+    //   现在"大信号不猛打"这件事已经交给 **Δu 硬约束**（见下面 du=15 N/步），
+    //   所以 Rd 只保留一小点，用来压残余高频（软低通），不再承担限速职责。
+    //   离线计算（R=1 那一档，L=0.18）：
     //     Rd     新增实极点   1Hz        10Hz       30Hz       50Hz
-    //     0(原)  -           988/157    988/157    988/157    988/157
-    //     1e2    -157 rad/s  928/152    871/143    624/102    448/73
-    //     1e3    -50 rad/s   802/141    567/100    253/45     159/28
-    //     1e4    -17 rad/s   562/117    231/48     84/17      51/11
-    //   原来两对闭环极点（-10±8.5j、-6.2±6.2j）在 Rd≤1e3 时基本不动。
-    //   还抖 -> 加大（3e3 / 1e4）；响应太肉、跟不上 -> 减小（3e2 / 1e2）。
-    //   注意：Rd 的含义与 dt_mpc 绑定，改 dt_mpc 后要重新调。
-    Rd << 5.0e3, 0.0,
-          0.0, 5.0e3;
+    //     0(纯 LQR) -         988/157    988/157    988/157    988/157
+    //     1e2    -157 rad/s   928/152    871/143    624/102    448/73
+    //     1e3    -50 rad/s    802/141    567/100    253/45     159/28
+    //     1e4    -17 rad/s    562/117    231/48     84/17      51/11
+    //   还抖 -> 3e2 / 1e3；响应太肉 -> 0。注意 Rd 与 dt_mpc 绑定，改 dt 要重调。
+    Rd << 1.0e2, 0.0,
+          0.0, 1.0e2;
 
     // 终端权重 F（6x6，增广系统）：★不要在这里调★
     //   这里只是占位 blkdiag(Q, R)，UpdateModel 会用增广 Riccati 解覆盖
     F = MatrixXd::Zero(na, na);
     F.block(0, 0, n, n) = Q;
     F.block(n, n, p, p) = R;
+
+    // ===== Δu 硬约束：|u_k − u_{k−1}| <= du（每步 = dt_mpc = 2 ms）=====
+    //   作用：给腿力加速度加一个"硬"上限。和 Rd（软惩罚）不同，小信号完全不受影响，
+    //         只有大误差时才会顶到这条限制上 —— 这样既不会像 Rd 那样拖慢小信号，
+    //         又能保证"打杆时不会一帧之内把 150 N 全打下去"。
+    //   15 N / 2 ms = 7.5 kN/s：0→150 N 需要 20 ms，约等于 4 个控制周期。
+    du << 15.0, 15.0;
+    //   约束矩阵是常量（D 与 −D），只有 k=0 的右端随 last_control 变（见 BuildConstraintBounds）
+    {
+        A_mat.setZero();
+        for (int k = 0; k < N; ++k)
+            for (int j = 0; j < p; ++j)
+            {
+                const int c = k * p + j;
+                A_mat(c, c) = 1.0;                       // 行 c       : +u_k − u_{k−1}
+                if (k > 0) A_mat(c, c - p) = -1.0;
+                A_mat(N * p + c, c) = -1.0;              // 行 Np+c    : −u_k + u_{k−1}
+                if (k > 0) A_mat(N * p + c, c - p) = 1.0;
+            }
+    }
 
     // 4 维模型（横滚/高度）由腿长决定：先按标称腿长建一次，之后随腿长在线重建
     UpdateModel(0.18, 0.18);
@@ -255,19 +279,19 @@ MPC_Controller::MPC_Controller(const int n, const int p, const int y, const int 
     GuE = MatrixXd::Zero(N * p, p);
     z0 = VectorXd::Zero(na);
     z_ref = VectorXd::Zero((N + 1) * na);
-    // 约束数据；当前只用 lb/ub
-    A_mat = MatrixXd::Zero(N * (n + p), n + p);
+    // 约束数据：lb/ub 是力矩盒；A_mat/lba/uba 是 Δu 硬约束（2*N*p 行）
+    A_mat.setZero(2 * N * p, N * p);
     lb = VectorXd::Zero(N * (p));
     ub = VectorXd::Zero(N * (p));
-    lba = VectorXd::Zero(N * (n + p));
-    uba = VectorXd::Zero(N * (n + p));
+    lba = VectorXd::Zero(2 * N * p);
+    uba = VectorXd::Zero(2 * N * p);
+    du  = VectorXd::Zero(p);
     last_control = VectorXd::Zero(p);
     // 尚未初始化 QP
     is_initialized = 0;
 
-    // qp = QProblem(N * p, 2 * N * (n +p));
-    // 30 个变量，0 个一般约束
-    qp = SQProblem(N * p, 0);
+    // 30 个变量，2*N*p = 60 个一般约束（Δu 的上下界）
+    qp = SQProblem(N * p, 2 * N * p);
     Options options;
     // 实时运行可改为 PL_NONE
     options.printLevel = PL_LOW;
@@ -437,6 +461,23 @@ void MPC_Controller::BuildConstraintBounds()
         // 重复 N 次 u_max
         ub.segment(i * p, p) = u_max;
     }
+
+    // ---- Δu 硬约束的右端：|u_k − u_{k−1}| <= du ----
+    //   行 c        :  u_k − u_{k−1} <= du      (k=0 时 u_{−1} = last_control)
+    //   行 Np + c   : −u_k + u_{k−1} <= du
+    //   只有 k=0 那一步的右端依赖上一拍输出，其余步骤全是常数 du。
+    lba.setConstant(-1.0e20);
+    uba.setConstant( 1.0e20);
+    for (int k = 0; k < N; ++k)
+    {
+        for (int j = 0; j < p; ++j)
+        {
+            const int c = k * p + j;
+            const double up = (k == 0) ? last_control(j) : 0.0;
+            uba(c)            = du(j) + up;
+            uba(N * p + c)    = du(j) - up;
+        }
+    }
 }
 
 /**
@@ -446,10 +487,10 @@ void MPC_Controller::BuildConstraintBounds()
  *     H, g, A, lb, ub, lbA, ubA, nWSR
  *
  * 这里：
- *     A    = nullptr  // 没有一般约束
- *     lbA  = nullptr
- *     ubA  = nullptr
- *     nWSR = 100      // 最大 working set 迭代次数
+ *     A    = A_mat    // Δu 硬约束矩阵（2*N*p 行）
+ *     lbA  = lba      // Δu 行只用了上界，lbA = -1e20
+ *     ubA  = uba
+ *     nWSR = 300      // 最大 working set 迭代次数（带一般约束后要放宽）
  *
  * init 会建立初始工作集和矩阵分解；
  * 之后每个周期用 hotstart 复用这些信息。
@@ -460,16 +501,16 @@ void MPC_Controller::initialize_qp()
     BuildConstraintBounds();
 
     // 最大 working set 迭代次数
-    int nWSR = 100;
+    int nWSR = 300;
 
     solver_status = qp.init(
         H.data(),
         g.data(),
-        nullptr,
+        A_mat.data(),
         lb.data(),
         ub.data(),
-        nullptr,
-        nullptr,
+        lba.data(),
+        uba.data(),
         nWSR);
 
     // 记录实际迭代次数，便于调试
@@ -705,19 +746,19 @@ void MPC_Controller::MPC_Calculate()
 
     // 每周期更新 g
     BuildGradientVector();
-    // 本项目 lb/ub 不变
+    // lb/ub（力矩盒）不变；Δu 行的右端每拍随 last_control 更新
     BuildConstraintBounds();
 
     // 已初始化：热启动
     if (is_initialized)
     {
-        int nWSR = 100;
+        int nWSR = 300;
 
-        // SQProblem：H 可能变化，hotstart 需要传入 H
+        // SQProblem：H 可能变化，hotstart 需要传入 H；A_mat/lba/uba 是 Δu 硬约束
         solver_status = qp.hotstart(
-            H.data(), g.data(), nullptr,
+            H.data(), g.data(), A_mat.data(),
             lb.data(), ub.data(),
-            nullptr, nullptr, nWSR
+            lba.data(), uba.data(), nWSR
         );
 
         // 失败则重新 init
