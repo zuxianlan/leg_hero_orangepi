@@ -219,7 +219,7 @@ void class_Chassis::Follow_Gimbal_Control()
     {
         // 腾空状态：关闭摩擦补偿，清零角速度PID输出
         Target_Theta = 0.0;
-        M = 130.0;
+        M = 120.0;
         F_mc = 0.0;
         PID_Omega.Set_Out(0.0);
     }
@@ -227,7 +227,7 @@ void class_Chassis::Follow_Gimbal_Control()
     {
         // 着地状态：根据滤波速度与陀螺仪Z轴角速度计算摩擦补偿力
         Target_Theta = 0.0;
-        M = 130.0;
+        M = 120.0;
         F_mc = Velocity_filter * INS->gyro[2] * 28.0f;
     }
     
@@ -285,7 +285,7 @@ void class_Chassis::Follow_Gimbal_Control()
     T_L = T[0];
     left_leg.Set_Tp(T[2]- PID_tp_omega.Get_Out()); 
     // u_I_height：高度环积分项（共模）。左腿 F0 向上为正，直接加
-    left_leg.Set_F0(MPC_body.u_out(0) + u_I_height - spring_forcel + M / cosf(left_leg.Get_theta()) + Jump_force - F_mc + 5.0f);
+    left_leg.Set_F0(MPC_body.u_out(0) + u_I_height - spring_forcel + M / cosf(left_leg.Get_theta()) + Jump_force - F_mc );
     left_leg.VMC_Calc_2();
 
     // ===== 右腿控制量计算 =====

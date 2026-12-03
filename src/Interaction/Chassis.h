@@ -215,7 +215,7 @@ private:
     //   只在 MPC_Body_Calc（1 kHz，固定 dt=1ms）里更新；不放进 MPC_Calculate（那里被限速，dt 会抖）
     //   Ki = K_h·ω_I，ω_I ≈ ω_h/3；Q_h=2e7、R=10 时 K_h≈990 N/m、ω_h≈7.4 rad/s
     //   ★开关：标定 M 时置 false（此时 u_I 强制为 0，F0 里不加任何积分修正）；标完再置 true
-    bool  u_I_height_enable = false;  // 积分项总开关（false = 关，便于用 u_out 直接读残差标 M）
+    bool  u_I_height_enable = true;  // 积分项总开关（false = 关，便于用 u_out 直接读残差标 M）
     float u_I_height      = 0.0f;     // 左右腿共模力修正 [N]（左腿 +，右腿 −）
     float u_I_height_ki   = 2500.0f;  // 积分增益 [N/(m·s)]
     float u_I_height_lim  = 40.0f;    // 积分项限幅 [N]，只需补残差
