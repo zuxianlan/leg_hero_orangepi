@@ -712,23 +712,33 @@ void class_Chassis::MPC_Body_Calc()
     last_call = now_tp;
     const bool mode_switch = (gap > 0.100);
 
-    // ================= 高度参考：一阶跟踪 + 速度前馈 =================
-    //   不再用五次多项式规划器（它每 1 mm 重规划一次、每次 0.05 s，输出比摇杆还慢）。
-    //   一阶参考的两大好处：
-    //     1) 参考平滑（8 Hz），摇杆的台阶不会直接进 MPC；
-    //     2) 它的导数可以精确写出，作为 x_ref(3) 的速度前馈 —— 打杆时环路不再"用误差去追"，
-    //        力脉冲从 70~100 N 降到几 N（这就是"响应快但不抖"的关键）。
-    //   注意：速度前馈不改变阻尼。代价项是 (dh − dh_ref)²，K_dh 用的还是同一个增益，
-    //         只是把速度误差的工作点从 dh 挪到 dh−dh_ref，闭环 ζ 不变。
-    static float h_ref_f = 0.0f;
-    constexpr float W_REF   = 50.0f;            // 参考带宽 [rad/s] ≈ 8 Hz（跟手不够改 80，想更柔改 30）
-    constexpr float VFF_MAX = 0.40f;            // 前馈速度上限 [m/s]：模式切换/大误差时防止 FF 爆到 8 m/s
-    if (mode_switch) { h_ref_f = Now_height; }  // 换模式：参考从当前高度起步
-    h_ref_f += W_REF * 1.0e-3f * (Target_height - h_ref_f);
+    // ================= 高度参考：限速 + 一阶平滑 + 速度前馈 =================
+    //   两级结构（缺一不可）：
+    //     1) 先限速：h_ref_cmd 以 ≤VREF 追目标（摇杆本身是 0.3 m/s，别让它跑更快）。
+    //        之前的写法是"一阶跟踪"，参考速度 = W_REF × 误差 —— 误差 20 cm 时它会以
+    //        10 m/s 冲向目标，而前馈被钳在 0.4 m/s，两者差 25 倍，环路被猛推 → 大幅上下摆。
+    //     2) 再一阶平滑：保证参考的导数连续（端点不跳变），前馈就是这个导数。
+    //   前馈不改变阻尼：代价项是 (dh − dh_ref)²，K_dh 用的是同一个增益，只是把速度误差的
+    //   工作点从 dh 挪到 dh − dh_ref，闭环 ζ 不变。
+    static float h_ref_cmd = 0.0f;   // 限速后的参考
+    static float h_ref_f   = 0.0f;   // 一阶平滑后的参考（真正喂给 MPC 的）
+    constexpr float VREF  = 0.30f;   // 参考最大速度 [m/s]
+    constexpr float W_REF = 50.0f;   // 平滑带宽 [rad/s] ≈ 8 Hz（跟手不够改 80，想更柔改 30）
+    if (mode_switch) { h_ref_cmd = Now_height; h_ref_f = Now_height; }  // 换模式：从当前高度起步
+
+    // 1) 限速
+    {
+        float d = Target_height - h_ref_cmd;
+        const float step = VREF * 1.0e-3f;
+        if (d >  step) d =  step;
+        if (d < -step) d = -step;
+        h_ref_cmd += d;
+    }
+    // 2) 一阶平滑 + 精确导数作速度前馈（天然被 VREF 限住，不需要另外钳位）
+    h_ref_f += W_REF * 1.0e-3f * (h_ref_cmd - h_ref_f);
+
     current_ref_height  = h_ref_f;
-    current_ref_dheight = W_REF * (Target_height - h_ref_f);   // = d(h_ref_f)/dt，精确导数
-    if (current_ref_dheight >  VFF_MAX) current_ref_dheight =  VFF_MAX;
-    if (current_ref_dheight < -VFF_MAX) current_ref_dheight = -VFF_MAX;
+    current_ref_dheight = W_REF * (h_ref_cmd - h_ref_f);   // = d(h_ref_f)/dt
     last_Target_height  = Target_height;
 
     // ================= 高度力积分项（消除前馈残差 / 摩擦造成的静差） =================

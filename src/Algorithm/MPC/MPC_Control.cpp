@@ -165,13 +165,16 @@ void MPC_Controller::MPC_Init()
     x_max <<  std::numbers::pi / 4.0,  0.5, 0.38, 1.0;
 
     // 状态权重 Q：roll/height 大，速度项小
-    //   h 项：K_h = 0.698·sqrt(Q_h/R)（R=10, m_eff≈18.1 kg），ω_h = sqrt(K_h/m_eff)
-    //     6.5e7 -> K_h 1778 N/m, ω_h 9.9 rad/s, u=±150 的线性区只有 ±8.4 cm（走 10cm 就饱和）
-    //     2.0e7 -> K_h  990 N/m, ω_h 7.4 rad/s, 线性区 ±15 cm，K_dh 从 250 降到 200
-    //   静差靠 Chassis 里新增的高度环积分项消除，不再靠堆 K_h（e/L = 前馈残差/150，与 Q_h 无关）
+    //   h 项：K_h = 0.698·sqrt(Q_h/R)，ω_h = sqrt(K_h/m_eff)
+    //   当前 R=1、m_eff≈26.3 kg（m_b 已改成 25.542）：
+    //     Q_h 1.0e7 -> K_h 2207 N/m, ω_h 9.2 rad/s, u=±150 的线性区只有 ±6.8 cm
+    //                  行程 0.13~0.37 有 24 cm -> 稍大一点的打杆就全程贴 ±150，进"饱和+限速换向"极限环
+    //     Q_h 4.0e6 -> K_h 1400 N/m, ω_h 7.3 rad/s, 线性区 ±10.7 cm   ★当前
+    //   注意：R 是左右腿共用、同时影响 roll 和 h 两个通道；只想改高度刚度就改 Q_h，不要动 R。
+    //   静差靠 Chassis 里的高度环积分项消除，不再靠堆 K_h。
     Q << 1.5e7, 0.0, 0.0, 0.0,
          0.0, 1.0e3, 0.0, 0.0,
-         0.0, 0.0, 1.0e7, 0.0,
+         0.0, 0.0, 7.0e6, 0.0,
          0.0, 0.0, 0.0, 1.0e2;
 
     // 控制权重 R：左右腿力惩罚 ★带宽旋钮
@@ -684,11 +687,20 @@ void MPC_Controller::MPC_Calculate()
     solved_once_ = true;
 
     // ---- 腿长变化 -> 重建模型 + H ----
-    if (!model_ready_ ||
-        std::fabs(leg_l_ - model_l_) > 2e-3 ||
-        std::fabs(leg_r_ - model_r_) > 2e-3)
+    //   阈值 2 mm -> 5 mm，并加 10 ms 最小间隔：否则腿一旦上下摆超过 ±2 mm，
+    //   每次求解（500 Hz）都会重算 6 维 DARE + M/C/H，并在环路里持续注入小扰动，
+    //   "摆动 -> 重建 -> 摆动"会自己维持住（回到低腿长也不消失）。
     {
-        UpdateModel(leg_l_, leg_r_);
+        constexpr double kLegRebuildThr = 5e-3;   // [m]
+        constexpr double kRebuildPeriod = 0.010;  // [s]
+        const bool leg_changed = std::fabs(leg_l_ - model_l_) > kLegRebuildThr ||
+                                 std::fabs(leg_r_ - model_r_) > kLegRebuildThr;
+        const bool period_ok = std::chrono::duration<double>(now - last_rebuild_).count() > kRebuildPeriod;
+        if (!model_ready_ || (leg_changed && period_ok))
+        {
+            UpdateModel(leg_l_, leg_r_);
+            last_rebuild_ = now;
+        }
     }
 
     // 每周期更新 g

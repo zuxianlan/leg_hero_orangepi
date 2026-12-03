@@ -119,7 +119,8 @@ private:
     bool   riccati_ok_  = false;            // F=Riccati 解是否收敛
     Eigen::MatrixXd P_riccati_;             // 上次解出的增广 Riccati 解 6x6（热启动用）
     bool   solved_once_ = false;            // 是否已经求解过至少一次
-    std::chrono::steady_clock::time_point last_solve_{};  // 上次求解时刻（按模型周期限速）
+    std::chrono::steady_clock::time_point last_solve_{};   // 上次求解时刻（按模型周期限速）
+    std::chrono::steady_clock::time_point last_rebuild_{}; // 上次模型重建时刻（最小重建间隔用）
 
     // 由腿长重建 4 维模型（14 维 Step 1.5 的横滚/高度块）+ 离散化 + M/C/H
     void UpdateModel(double L_l, double L_r);
