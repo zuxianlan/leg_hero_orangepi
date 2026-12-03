@@ -703,7 +703,7 @@ void class_Chassis::Ground_Detection()
 void class_Chassis::MPC_Body_Calc()
 {
     // ---- 模式切换检测：本函数只在 Follow_Gimbal_Control 里调用，
-    //      距上次调用 >100 ms 说明真正换了模式 -> 清积分项（10 ms 级的手抖不算）----
+    //      距上次调用 >100 ms 说明真正换了模式 -> 清积分项/参考（10 ms 级的手抖不算）----
     static std::chrono::steady_clock::time_point last_call{};
     const auto now_tp = std::chrono::steady_clock::now();
     const double gap = (last_call.time_since_epoch().count() == 0)
@@ -711,37 +711,46 @@ void class_Chassis::MPC_Body_Calc()
                      : std::chrono::duration<double>(now_tp - last_call).count();
     last_call = now_tp;
     const bool mode_switch = (gap > 0.100);
-    if (mode_switch) { u_I_height = 0.0f; }
 
-    if (fabs(Target_height - last_Target_height) > 0.001f) 
-    {
-        height_planner.MoveTo(Now_height, Target_height, Now_dheight, Target_dheight, 0.05f); // 0.5����ɶ���?
-        last_Target_height = Target_height;
-    }
-
-    if (height_planner.is_planning) 
-    {
-        height_planner.Step(dt, current_ref_height, current_ref_dheight);
-    } else 
-    {
-        current_ref_height = Target_height;
-        current_ref_dheight = 0.0f;
-    }
+    // ================= 高度参考：一阶跟踪 + 速度前馈 =================
+    //   不再用五次多项式规划器（它每 1 mm 重规划一次、每次 0.05 s，输出比摇杆还慢）。
+    //   一阶参考的两大好处：
+    //     1) 参考平滑（8 Hz），摇杆的台阶不会直接进 MPC；
+    //     2) 它的导数可以精确写出，作为 x_ref(3) 的速度前馈 —— 打杆时环路不再"用误差去追"，
+    //        力脉冲从 70~100 N 降到几 N（这就是"响应快但不抖"的关键）。
+    //   注意：速度前馈不改变阻尼。代价项是 (dh − dh_ref)²，K_dh 用的还是同一个增益，
+    //         只是把速度误差的工作点从 dh 挪到 dh−dh_ref，闭环 ζ 不变。
+    static float h_ref_f = 0.0f;
+    constexpr float W_REF   = 50.0f;            // 参考带宽 [rad/s] ≈ 8 Hz（跟手不够改 80，想更柔改 30）
+    constexpr float VFF_MAX = 0.40f;            // 前馈速度上限 [m/s]：模式切换/大误差时防止 FF 爆到 8 m/s
+    if (mode_switch) { h_ref_f = Now_height; }  // 换模式：参考从当前高度起步
+    h_ref_f += W_REF * 1.0e-3f * (Target_height - h_ref_f);
+    current_ref_height  = h_ref_f;
+    current_ref_dheight = W_REF * (Target_height - h_ref_f);   // = d(h_ref_f)/dt，精确导数
+    if (current_ref_dheight >  VFF_MAX) current_ref_dheight =  VFF_MAX;
+    if (current_ref_dheight < -VFF_MAX) current_ref_dheight = -VFF_MAX;
+    last_Target_height  = Target_height;
 
     // ================= 高度力积分项（消除前馈残差 / 摩擦造成的静差） =================
     //   放在这里的原因：本函数 1 kHz 固定调用，dt 恒为 1 ms；
     //   MPC_Calculate 被 steady_clock 限速（~500 Hz），dt 会抖，不能用来积分。
     //   增益 Ki = K_h·ω_I，ω_I ≈ ω_h/3；Q_h=2e7/R=10 时 K_h≈990、ω_h≈7.4 -> Ki=2500。
-    //   冻结条件（任一成立则不积）：换模式 / 参考在规划 / 腾空 / 力已接近饱和 / 腿在快速伸缩。
+    //   冻结条件（任一成立则不积）：换模式 / 参考在动 / 腾空 / 力已接近饱和 / 腿在快速伸缩。
+    //   ★开关：u_I_height_enable = false 时积分项强制为 0（标定 M 时用）。
+    if (!u_I_height_enable)
     {
-        const float e_h        = Target_height - Now_height;      // 与 x_ref 用同一个参考
-        const bool  ref_moving = height_planner.is_planning ||
-                                 (fabsf(current_ref_height - Target_height) > 1.0e-3f);
+        u_I_height = 0.0f;      // 关掉：不给 F0 加任何积分修正（同时也清掉历史值）
+    }
+    else if (mode_switch) { u_I_height = 0.0f; }
+    else
+    {
+        const float e_h        = current_ref_height - Now_height;  // 与 x_ref 用同一个参考
+        const bool  ref_moving = fabsf(current_ref_height - Target_height) > 1.0e-3f;
         const bool  airborne   = (chassis_fsm_mode == ABOVE_GROUND);
         const bool  saturating = fabsf(MPC_body.u_out(0) + u_I_height) > 0.9f * 150.0f;
         const bool  slewing    = fabsf(Now_dheight) > 0.20f;
 
-        if (!(mode_switch || ref_moving || airborne || saturating || slewing))
+        if (!(ref_moving || airborne || saturating || slewing))
         {
             u_I_height += u_I_height_ki * e_h * 1.0e-3f;
             if (u_I_height >  u_I_height_lim) u_I_height =  u_I_height_lim;
@@ -772,8 +781,8 @@ void class_Chassis::MPC_Body_Calc()
     {
         MPC_body.x_ref(i*4) = Target_Roll;
         MPC_body.x_ref(i*4+1) = 0.0;
-        MPC_body.x_ref(i*4+2) = Target_height;
-        MPC_body.x_ref(i*4+3) = Target_dheight;
+        MPC_body.x_ref(i*4+2) = current_ref_height;    // ← 平滑参考（原来是 Target_height 阶跃）
+        MPC_body.x_ref(i*4+3) = current_ref_dheight;   // ← 速度前馈（原来恒 0，导致打杆时冲出 5~7 cm 误差）
     }
 
     // 主分支的 4 维模型依赖腿长：每拍把实测腿长喂进去（变化 >2 mm 才整块重建）
